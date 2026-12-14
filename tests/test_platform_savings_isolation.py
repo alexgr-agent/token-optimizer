@@ -212,6 +212,55 @@ def test_sidechain_pool_prices_claude_transcripts_on_claude(monkeypatch, tmp_pat
     assert pool["actual_usd"] > 0
 
 
+def test_sidechain_pool_deduplicates_without_the_full_session_parser(monkeypatch, tmp_path):
+    mod, _snap, claude_dir = _import_measure(monkeypatch, tmp_path, "claude")
+    newest = _write_sidechain_transcript(claude_dir, n_calls=1)
+    line = json.loads(newest.read_text(encoding="utf-8"))
+    earlier = newest.parent / "agent-earlier.jsonl"
+    line["message"]["usage"]["input_tokens"] *= 2
+    chunk = json.dumps(line)
+    line["message"]["usage"]["output_tokens"] *= 3
+    earlier.write_text(chunk + "\n" + json.dumps(line) + "\n", encoding="utf-8")
+    stamp = newest.stat().st_mtime
+    os.utime(earlier, (stamp - 1, stamp - 1))
+
+    def no_full_parse(*_args, **_kwargs):
+        pytest.fail("sidechain pricing must not retain full parsed sessions or a Python request ledger")
+
+    monkeypatch.setattr(mod, "_parse_session_jsonl", no_full_parse)
+    pool = mod._subagent_pool_savings(days=30, baseline_opus_share=0.95,
+                                    tier="anthropic", fresh=True)
+    expected = mod._subagent_model_cost(OPUS, 800000, 0, 27000, 0, 0, 0,
+                                        {OPUS: 1.0}, "anthropic")
+    assert pool["sessions"] == 2
+    assert pool["actual_usd"] == round(expected, 2)
+    assert not mod._parse_session_jsonl_cache
+
+
+def test_sidechain_pool_preserves_zero_usage_models_and_odd_request_ids(monkeypatch, tmp_path):
+    mod, _snap, claude_dir = _import_measure(monkeypatch, tmp_path, "claude")
+    path = _write_sidechain_transcript(claude_dir, n_calls=1)
+    record = json.loads(path.read_text(encoding="utf-8"))
+    rows = [json.dumps(record)]
+    record["requestId"] = "odd-" + chr(0xD800)
+    record["message"]["usage"]["input_tokens"] = 2**70
+    rows.append(json.dumps(record))
+    record["message"]["usage"]["input_tokens"] = 2**68  # streamed duplicate, not a new call
+    rows.append(json.dumps(record))
+    record["requestId"] = "zero"
+    record["message"]["model"] = "claude-sonnet-4-6"
+    record["message"]["usage"] = {"input_tokens": 0}
+    rows.append(json.dumps(record))
+    path.write_text("\n".join(rows), encoding="utf-8")
+    pool = mod._subagent_pool_savings(days=30, baseline_opus_share=0.95,
+                                    tier="anthropic", fresh=True)
+    expected = mod._subagent_model_cost(OPUS, float(2**70 + 400000), 0, 18000, 0, 0, 0,
+                                        {OPUS: 1.0}, "anthropic")
+    assert pool["sessions"] == 1
+    assert pool["actual_usd"] == round(expected, 2)
+    assert pool["by_model"][mod._friendly_model("claude-sonnet-4-6")] == 0.0
+
+
 @pytest.mark.parametrize("runtime", FOREIGN_RUNTIMES)
 def test_sidechain_pool_silent_off_claude(monkeypatch, tmp_path, runtime):
     """A foreign runtime must never price ~/.claude sidechain transcripts.
